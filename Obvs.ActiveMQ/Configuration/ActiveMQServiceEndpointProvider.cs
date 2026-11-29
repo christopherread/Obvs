@@ -31,8 +31,10 @@ namespace Obvs.ActiveMQ.Configuration
         private readonly string _selector;
         private readonly Func<IDictionary, bool> _propertyFilter;
         private readonly Func<TMessage, Dictionary<string, object>> _propertyProvider;
-        private readonly Lazy<IConnection> _endpointConnection;
-        private readonly Lazy<IConnection> _endpointClientConnection;
+        private readonly Func<IConnection> _endpointConnection;
+        private readonly Func<IConnection> _endpointClientConnection;
+        private readonly Func<IDisposable> _closeEndpointConnection;
+        private readonly Func<IDisposable> _closeEndpointClientConnection;
         private readonly bool _noLocal;
 
         public ActiveMQServiceEndpointProvider(string serviceName,
@@ -78,13 +80,20 @@ namespace Obvs.ActiveMQ.Configuration
                     connectionFactoryConfiguration(endpointClientConnectionFactory);
                 }
 
-                _endpointConnection = endpointConnectionFactory.CreateLazyConnection(userName, password);
-                _endpointClientConnection = endpointClientConnectionFactory.CreateLazyConnection(userName, password);
+                var endpointConnection = new ReconnectingConnection(endpointConnectionFactory, userName, password);
+                var endpointClientConnection = new ReconnectingConnection(endpointClientConnectionFactory, userName, password);
+                _endpointConnection = endpointConnection.Get;
+                _endpointClientConnection = endpointClientConnection.Get;
+                _closeEndpointConnection = () => endpointConnection;
+                _closeEndpointClientConnection = () => endpointClientConnection;
             }
             else
             {
-                _endpointConnection = sharedConnection;
-                _endpointClientConnection = sharedConnection;
+                // The app's own connection, which it replaces itself if it's lost
+                _endpointConnection = () => sharedConnection.Value;
+                _endpointClientConnection = _endpointConnection;
+                _closeEndpointConnection = () => GetConnectionDisposable(sharedConnection);
+                _closeEndpointClientConnection = _closeEndpointConnection;
             }
         }
 
@@ -97,10 +106,10 @@ namespace Obvs.ActiveMQ.Configuration
                     CreatePublisher<TEvent>(_endpointConnection, EventsDestination),
                     CreatePublisher<TResponse>(_endpointConnection, ResponsesDestination),
                     typeof(TServiceMessage)),
-                GetConnectionDisposable(_endpointConnection));
+                _closeEndpointConnection());
         }
 
-        private IMessageSource<T> CreateSource<T>(Lazy<IConnection> connection, string destination) where T : class, TMessage
+        private IMessageSource<T> CreateSource<T>(Func<IConnection> connection, string destination) where T : class, TMessage
         {
             List<Tuple<Type, AcknowledgementMode>> queueTypes;
             var acknowledgementMode = GetAcknowledgementMode<T>();
@@ -130,7 +139,7 @@ namespace Obvs.ActiveMQ.Configuration
                 acknowledgementMode, _noLocal);
         }
 
-        private IMessagePublisher<T> CreatePublisher<T>(Lazy<IConnection> connection, string destination) where T : class, TMessage
+        private IMessagePublisher<T> CreatePublisher<T>(Func<IConnection> connection, string destination) where T : class, TMessage
         {
             List<Tuple<Type, AcknowledgementMode>> queueTypes;
 
@@ -186,7 +195,7 @@ namespace Obvs.ActiveMQ.Configuration
                     CreatePublisher<TRequest>(_endpointClientConnection, RequestsDestination),
                     CreatePublisher<TCommand>(_endpointClientConnection, CommandsDestination),
                     typeof(TServiceMessage)),
-                GetConnectionDisposable(_endpointClientConnection));
+                _closeEndpointClientConnection());
         }
 
         private DestinationType GetDestinationType<T>() where T : TMessage

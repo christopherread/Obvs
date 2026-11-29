@@ -13,7 +13,7 @@ namespace Obvs.ActiveMQ.Configuration
     internal static class DestinationFactory
     {
         public static MessagePublisher<TMessage> CreatePublisher<TMessage>(
-            Lazy<IConnection> lazyConnection, 
+            Func<IConnection> connection, 
             string destination, 
             DestinationType destinationType, 
             IMessageSerializer messageSerializer, 
@@ -25,7 +25,7 @@ namespace Obvs.ActiveMQ.Configuration
             where TMessage : class
         {
             return new MessagePublisher<TMessage>(
-                lazyConnection,
+                connection,
                 CreateDestination(destination, destinationType),
                 messageSerializer,
                 propertyProvider,
@@ -36,7 +36,7 @@ namespace Obvs.ActiveMQ.Configuration
         }
 
         public static MessageSource<TMessage> CreateSource<TMessage, TServiceMessage>(
-            Lazy<IConnection> lazyConnection,
+            Func<IConnection> connection,
             string destination,
             DestinationType destinationType,
             IMessageDeserializerFactory deserializerFactory,
@@ -50,7 +50,7 @@ namespace Obvs.ActiveMQ.Configuration
             where TServiceMessage : class
         {
             return new MessageSource<TMessage>(
-                lazyConnection,
+                connection,
                 deserializerFactory.Create<TMessage, TServiceMessage>(assemblyFilter, typeFilter),
                 CreateDestination(destination, destinationType),
                 mode, selector, propertyFilter, noLocal);

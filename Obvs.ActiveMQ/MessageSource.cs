@@ -29,7 +29,7 @@ namespace Obvs.ActiveMQ
         private readonly IDictionary<string, IMessageDeserializer<TMessage>> _deserializers;
         private readonly IDestination _destination;
         private readonly Apache.NMS.AcknowledgementMode _mode;
-        private readonly Lazy<IConnection> _lazyConnection;
+        private readonly Func<IConnection> _connection;
         private readonly bool _noLocal;
         private readonly object _gate = new object();
         private IObservable<TMessage> _shared;
@@ -55,9 +55,21 @@ namespace Obvs.ActiveMQ
             string selector = null,
             Func<IDictionary, bool> propertyFilter = null,
             bool noLocal = false)
+            : this(() => lazyConnection.Value, deserializers, destination, mode, selector, propertyFilter, noLocal)
+        {
+        }
+
+        // A connection that's replaced once it's lost, as a service's is
+        internal MessageSource(Func<IConnection> connection,
+            IEnumerable<IMessageDeserializer<TMessage>> deserializers,
+            IDestination destination,
+            AcknowledgementMode mode = AcknowledgementMode.AutoAcknowledge,
+            string selector = null,
+            Func<IDictionary, bool> propertyFilter = null,
+            bool noLocal = false)
         {
             _deserializers = deserializers.ToDictionary(d => d.TypeName);
-            _lazyConnection = lazyConnection;
+            _connection = connection;
             _destination = destination;
             _mode = mode == AcknowledgementMode.ClientAcknowledge ? Apache.NMS.AcknowledgementMode.ClientAcknowledge : Apache.NMS.AcknowledgementMode.AutoAcknowledge;
             _selector = selector;
@@ -78,7 +90,7 @@ namespace Obvs.ActiveMQ
                     ISession session;
                     try
                     {
-                        connection = _lazyConnection.Value;
+                        connection = _connection();
                         session = connection.CreateSession(_mode);
                     }
                     catch
@@ -93,6 +105,8 @@ namespace Obvs.ActiveMQ
                         .Select(message => new { message, deserializer = GetDeserializer(message) })
                         .Where(msg => msg.deserializer != null)
                         .Select(msg => DeserializeAndAcknowledge(msg.message, msg.deserializer))
+                        // A lost connection's consumer stops without a word, so fail, and the bus subscribes again
+                        .Merge(Lost(connection))
                         // Hand messages to subscribers on the task pool, in order. Subscriber code running on the
                         // session's dispatch thread could otherwise deadlock it, for example by disposing the bus,
                         // which stops the connection and waits for that thread.
@@ -102,17 +116,36 @@ namespace Obvs.ActiveMQ
 
                     return Disposable.Create(() =>
                     {
-                        subscription.Dispose();
-                        ConnectionClosing.Close(connection, () =>
+                        try
                         {
-                            session.Close();
-                            session.Dispose();
-                        });
+                            subscription.Dispose();
+                            ConnectionClosing.Close(connection, () =>
+                            {
+                                session.Close();
+                                session.Dispose();
+                            });
+                        }
+                        catch (NMSException)
+                        {
+                            // The connection was lost, and its consumer and session with it
+                        }
                     });
                 });
 
                 var retryDelay = RetryDelay;
                 return retryDelay > TimeSpan.Zero ? receive.DelaySubscription(retryDelay) : receive;
+            });
+        }
+
+        // Off NMS's thread: failing closes the source's consumer, and NMS stops calling the connection's exception listeners,
+        // the other sources' among them, at the first that throws
+        private static IObservable<TMessage> Lost(IConnection connection)
+        {
+            return Observable.Create<TMessage>(observer =>
+            {
+                ExceptionListener listener = exception => TaskPoolScheduler.Default.Schedule(() => observer.OnError(exception));
+                connection.ExceptionListener += listener;
+                return Disposable.Create(() => connection.ExceptionListener -= listener);
             });
         }
 
