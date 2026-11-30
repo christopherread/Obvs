@@ -27,6 +27,10 @@ For brokers in a pair or a network, such as Amazon MQ's active and standby broke
 
 By default, NMS waits for ever for a broker to come back. While none was up, sends, requests, a host's start and disposing the bus would all wait with it. So unless the URI sets `transport.timeout`, Obvs sets it to 5 seconds. While no broker is up, a host's start waits up to that long, and a send or request fails after it. The service then connects again as it would with a `tcp:` URI.
 
+A send stops waiting as soon as its `CancellationToken` is cancelled, even before `transport.timeout`. NMS can't be interrupted, so the message may still reach a broker that comes back within `transport.timeout`.
+
+A request first subscribes to its responses, on the calling thread, and only then can its timeout or token end it. When no other request is waiting, subscribing opens a session with the broker. While no broker is up, that waits up to `transport.timeout`, and then the request fails.
+
 Failover options follow the list of brokers, each with the `transport.` prefix. NMS ignores them without it.
 
 | Option | NMS's default | What it does |

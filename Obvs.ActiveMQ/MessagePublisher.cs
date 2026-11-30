@@ -166,7 +166,25 @@ namespace Obvs.ActiveMQ
                 throw new InvalidOperationException("MessagePublisher has been disposed already.");
             }
 
-            return _publishMethod(message, headers, cancellationToken);
+            var publish = _publishMethod(message, headers, cancellationToken);
+            return cancellationToken.CanBeCanceled ? FinishedOrCancelledAsync(publish, cancellationToken) : publish;
+        }
+
+        // NMS takes no token once it's sending, and NMS's failover: transport waits for a broker until its timeout.
+        // So the caller stops waiting once cancelled, and the send carries on until it's sent or fails: a cancelled send
+        // may still reach the broker. Its failure then goes nowhere, as the caller has gone.
+        private static async Task FinishedOrCancelledAsync(Task publish, CancellationToken cancellationToken)
+        {
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelled.TrySetResult(true)))
+            {
+                if (await Task.WhenAny(publish, cancelled.Task).ConfigureAwait(false) != publish)
+                {
+                    _ = publish.ContinueWith(sent => sent.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+            }
+            await publish.ConfigureAwait(false);
         }
 
         // A publish still waiting its turn is dropped if it's cancelled by then
