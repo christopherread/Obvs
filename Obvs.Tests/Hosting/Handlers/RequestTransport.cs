@@ -11,12 +11,16 @@ using Obvs.Types;
 namespace Obvs.Tests.Hosting.Handlers
 {
     // A client transport over the real ServiceEndpointClient. Sending a request fails with SendFailure while it's
-    // set, and otherwise answers with a Quote at once, during the send, as the in-memory transport can.
+    // set, and otherwise answers with a Quote at once, during the send, as the in-memory transport can. While Broker is
+    // set, subscribing to responses waits until it's set, as Kafka's source does for its partitions and ActiveMQ's does
+    // while its failover: transport waits for a broker.
     public sealed class RequestTransport : IServiceEndpointProvider<IMessage, ICommand, IEvent, IRequest, IResponse>
     {
         private readonly Subject<IResponse> _responses = new Subject<IResponse>();
 
         public Exception SendFailure { get; set; }
+
+        public ManualResetEventSlim Broker { get; set; }
 
         public IServiceEndpoint<IMessage, ICommand, IEvent, IRequest, IResponse> CreateEndpoint()
         {
@@ -25,7 +29,11 @@ namespace Obvs.Tests.Hosting.Handlers
 
         public IServiceEndpointClient<IMessage, ICommand, IEvent, IRequest, IResponse> CreateEndpointClient()
         {
-            return new ServiceEndpointClient(new Source<IEvent>(Observable.Never<IEvent>()), new Source<IResponse>(_responses),
+            return new ServiceEndpointClient(new Source<IEvent>(Observable.Never<IEvent>()), new Source<IResponse>(Observable.Defer(() =>
+                {
+                    Broker?.Wait(TimeSpan.FromSeconds(30));
+                    return _responses;
+                })),
                 new RequestPublisher(this), new DefaultMessagePublisher<ICommand>(), typeof(IOrderMessage));
         }
 

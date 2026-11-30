@@ -29,7 +29,7 @@ By default, NMS waits for ever for a broker to come back. While none was up, sen
 
 A send stops waiting as soon as its `CancellationToken` is cancelled, even before `transport.timeout`. NMS can't be interrupted, so the message may still reach a broker that comes back within `transport.timeout`.
 
-A request first subscribes to its responses, on the calling thread, and only then can its timeout or token end it. When no other request is waiting, subscribing opens a session with the broker. While no broker is up, that waits up to `transport.timeout`, and then the request fails.
+A request's token ends it straight away. Its timeout runs from when it's sent, once it has subscribed to its responses. When no other request is waiting, subscribing opens a session with the broker, and while no broker is up that waits up to `transport.timeout`, and then the request fails.
 
 Failover options follow the list of brokers, each with the `transport.` prefix. NMS ignores them without it.
 

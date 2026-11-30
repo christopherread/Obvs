@@ -49,6 +49,8 @@ namespace Obvs.Tests.Hosting.Handlers
             await using var harness = await StartOrdersAsync(time: time);
 
             var pending = harness.Client.RequestAsync(new GetQuote("sku-1"), TimeSpan.FromMinutes(5), Ct);
+            // The timeout runs from when the request is sent, which happens off the caller's thread
+            await harness.Requested<GetQuote>();
             time.Advance(TimeSpan.FromMinutes(6));
 
             // Completes because virtual time passed, long before five real minutes
@@ -63,6 +65,7 @@ namespace Obvs.Tests.Hosting.Handlers
             await using var harness = await StartOrdersAsync(time: time);
 
             var pending = harness.Client.RequestAsync(new GetQuote("sku-1"), Ct);
+            await harness.Requested<GetQuote>();
             time.Advance(TimeSpan.FromSeconds(29));
             await Task.Delay(100, Ct);
 
@@ -79,6 +82,7 @@ namespace Obvs.Tests.Hosting.Handlers
             await using var harness = await StartOrdersAsync(obvs => obvs.WithRequestTimeout(TimeSpan.FromMinutes(2)), time);
 
             var pending = harness.Client.RequestAsync(new GetQuote("sku-1"), Ct);
+            await harness.Requested<GetQuote>();
             time.Advance(TimeSpan.FromSeconds(90));
             await Task.Delay(100, Ct);
 
@@ -173,6 +177,62 @@ namespace Obvs.Tests.Hosting.Handlers
             await using var harness = await StartClientAsync(new RequestTransport());
 
             var quote = await harness.Client.RequestAsync(new GetQuote("sku-1"), TimeSpan.FromSeconds(5), Ct);
+
+            Assert.Equal("sku-1", quote.Sku);
+        }
+
+        [Fact]
+        public async Task ShouldReturnWhileTheResponsesAreSubscribing()
+        {
+            using var broker = new ManualResetEventSlim();
+            await using var harness = await StartClientAsync(new RequestTransport { Broker = broker });
+            try
+            {
+                var calling = Task.Factory.StartNew(() => harness.Client.RequestAsync(new GetQuote("sku-1"), TimeSpan.FromSeconds(5), Ct),
+                    Ct, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+
+                var pending = await calling.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+
+                Assert.False(pending.IsCompleted);
+                broker.Set();
+                Assert.Equal("sku-1", (await pending).Sku);
+            }
+            finally
+            {
+                broker.Set();
+            }
+        }
+
+        [Fact]
+        public async Task ShouldStopWaitingWhenCancelledWhileTheResponsesAreSubscribing()
+        {
+            using var broker = new ManualResetEventSlim();
+            await using var harness = await StartClientAsync(new RequestTransport { Broker = broker });
+            try
+            {
+                using var cancellation = new CancellationTokenSource();
+                var pending = await Task.Factory.StartNew(() => harness.Client.RequestAsync(new GetQuote("sku-1"), TimeSpan.FromMinutes(5), cancellation.Token),
+                    Ct, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(5), Ct);
+
+                cancellation.Cancel();
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending).WaitAsync(TimeSpan.FromSeconds(2), Ct);
+            }
+            finally
+            {
+                broker.Set();
+            }
+        }
+
+        [Fact]
+        public async Task ShouldTimeARequestFromWhenItIsSent()
+        {
+            // Subscribing takes longer than the timeout, as joining a Kafka consumer group can, and doesn't count
+            using var broker = new ManualResetEventSlim();
+            await using var harness = await StartClientAsync(new RequestTransport { Broker = broker });
+            _ = Task.Delay(TimeSpan.FromSeconds(1), Ct).ContinueWith(_ => broker.Set(), TaskScheduler.Default);
+
+            var quote = await harness.Client.RequestAsync(new GetQuote("sku-1"), TimeSpan.FromMilliseconds(500), Ct);
 
             Assert.Equal("sku-1", quote.Sku);
         }

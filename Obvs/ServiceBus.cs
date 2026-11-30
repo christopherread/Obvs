@@ -142,11 +142,27 @@ namespace Obvs
 
             using (var waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                // Both started before the first await, so the timeout runs from when the request was sent
-                var response = GetResponses(request, headers).OfType<TResponse>().FirstAsync().ToTask(waiting.Token);
-                var expiry = Delay(timeout, waiting.Token);
+                var token = waiting.Token;
+                var expiry = new RequestExpiry(() => Delay(timeout, token));
+                // Subscribed off the caller's thread, as a transport may wait for its broker while it subscribes: Kafka's
+                // for its partitions, and ActiveMQ's while its failover: transport has no broker. The token can end the
+                // request meanwhile. The timeout runs from when the request is sent, once its responses are subscribed
+                // to, so it's started before the request can be delivered.
+                var subscribing = Task.Factory.StartNew(
+                    () => RequestSends.WhenSending(expiry.Start, () => GetResponses(request, headers).OfType<TResponse>().FirstAsync().ToTask(token)),
+                    CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
 
-                var first = await Task.WhenAny(response, expiry).ConfigureAwait(false);
+                if (await Task.WhenAny(subscribing, WhenCancelled(token)).ConfigureAwait(false) != subscribing)
+                {
+                    waiting.Cancel();
+                    Abandon(subscribing);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                var response = await subscribing.ConfigureAwait(false);
+                // An endpoint client that didn't say when it sent has sent by now
+                expiry.Start();
+
+                var first = await Task.WhenAny(response, expiry.Task).ConfigureAwait(false);
                 // Stops listening for responses, or stops the timer, whichever is still running
                 waiting.Cancel();
                 cancellationToken.ThrowIfCancellationRequested();
@@ -157,6 +173,54 @@ namespace Obvs
             }
 
             throw new TimeoutException($"No {typeof(TResponse).Name} response to {request.GetType().Name} within {timeout}.");
+        }
+
+        private static Task WhenCancelled(CancellationToken cancellationToken)
+        {
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            cancellationToken.Register(() => cancelled.TrySetResult(true));
+            return cancelled.Task;
+        }
+
+        // A request given up on while subscribing still finishes subscribing, and fails or is cancelled then, with no
+        // one waiting for it
+        private static void Abandon<TResponse>(Task<Task<TResponse>> subscribing)
+        {
+            _ = subscribing.ContinueWith(subscribed =>
+            {
+                if (subscribed.IsFaulted)
+                {
+                    _ = subscribed.Exception;
+                }
+                else if (subscribed.Status == TaskStatus.RanToCompletion)
+                {
+                    _ = subscribed.Result.ContinueWith(response => response.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        // A request's timer, started once, when the request is about to be sent
+        private sealed class RequestExpiry
+        {
+            private readonly Func<Task> _delay;
+            private readonly TaskCompletionSource<Task> _timer = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _started;
+
+            public RequestExpiry(Func<Task> delay)
+            {
+                _delay = delay;
+            }
+
+            public Task Task => _timer.Task.Unwrap();
+
+            public void Start()
+            {
+                if (Interlocked.Exchange(ref _started, 1) == 0)
+                {
+                    _timer.SetResult(_delay());
+                }
+            }
         }
 
         /// <inheritdoc />
