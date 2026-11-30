@@ -307,6 +307,40 @@ namespace Obvs.ActiveMQ.Tests.Hosting
         }
 
         [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldCancelARequestWhileNoFailoverBrokerIsUp()
+        {
+            const string serviceName = "obvs-activemq-failover-cancel-request";
+            using var broker = new BrokerProxy(TestBroker.Uri);
+            broker.Start();
+            // Long enough that only cancelling can end the request in time
+            var brokerUri = $"activemq:failover:({broker.Address})?transport.timeout=60000";
+            using var service = await StartHostAsync(serviceName, s => s.AsServer()
+                .HandleRequest<GetQuote, Quote>((request, context, ct) => Task.FromResult(new Quote { Price = 9.99m })), brokerUri);
+            using var client = await StartHostAsync(serviceName, s => s.AsClient(), brokerUri);
+            var sender = client.Services.GetRequiredService<IServiceBusClient>();
+            Assert.Equal(9.99m, (await RequestUntilAnsweredAsync(sender)).Price);
+
+            broker.Stop();
+            try
+            {
+                // Once NMS has seen the broker go
+                await Task.Delay(1000, TestContext.Current.CancellationToken);
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                var calling = Task.Factory.StartNew(() => sender.RequestAsync(new GetQuote { Sku = "sku-1" }, TimeSpan.FromMinutes(5), cancellation.Token),
+                    TestContext.Current.CancellationToken, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+
+                var request = await CompletesAsync(calling, "Calling RequestAsync while no failover: broker is up");
+                await FinishesAsync(request, "A cancelled request while no failover: broker is up", TimeSpan.FromSeconds(5));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+            }
+            finally
+            {
+                // So the hosts can be disposed, whatever happened
+                broker.Start();
+            }
+        }
+
+        [Fact, Trait("Category", "Explicit")]
         public async Task ShouldDisposeWhileNoFailoverBrokerIsUp()
         {
             const string serviceName = "obvs-activemq-failover-dispose";

@@ -125,6 +125,8 @@ namespace Obvs.Testing.Tests
                 TestContext.Current.CancellationToken);
 
             var pending = harness.Client.RequestAsync(new GetQuote("sku-1"), TestContext.Current.CancellationToken);
+            // The timeout runs from when the request is sent, which happens off the caller's thread
+            await harness.Requested<GetQuote>();
             time.Advance(TimeSpan.FromMinutes(1));
 
             await Assert.ThrowsAsync<TimeoutException>(() => pending).WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
