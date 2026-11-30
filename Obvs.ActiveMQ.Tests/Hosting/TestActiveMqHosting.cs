@@ -215,6 +215,188 @@ namespace Obvs.ActiveMQ.Tests.Hosting
             Assert.Equal(9.99m, (await RequestUntilAnsweredAsync(sender)).Price);
         }
 
+        // A failover: URI's transport reconnects by itself, and waits for a broker as long as its timeout, which Obvs gives
+        // one, so a service waits no longer for a failover: broker than for a tcp: one before it fails and tries again
+
+        [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldStartAndReceiveOnceAFailoverBrokerIsUp()
+        {
+            const string serviceName = "obvs-activemq-failover-starts-later";
+            using var broker = new BrokerProxy(TestBroker.Uri);
+            var brokerUri = $"activemq:failover:({broker.Address})";
+            var received = new ConcurrentQueue<string>();
+            // Off the test's thread, as a start that's waiting for the broker blocks its caller
+            using var service = await CompletesAsync(Task.Run(() => StartHostAsync(serviceName, s => s.AsServer()
+                .HandleCommand<PlaceOrder>((command, context, ct) =>
+                {
+                    received.Enqueue(command.OrderId);
+                    return Task.CompletedTask;
+                }), brokerUri), TestContext.Current.CancellationToken), "Starting the service before its failover: broker");
+            using var client = await CompletesAsync(Task.Run(() => StartHostAsync(serviceName, s => s.AsClient(), brokerUri), TestContext.Current.CancellationToken),
+                "Starting the client before its failover: broker");
+
+            broker.Start();
+
+            await SendUntilReceivedAsync(client.Services.GetRequiredService<IServiceBusClient>(), "o-1", received);
+        }
+
+        [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldFailSendsAndRequestsWhileNoFailoverBrokerIsUp()
+        {
+            const string serviceName = "obvs-activemq-failover-down";
+            using var broker = new BrokerProxy(TestBroker.Uri);
+            broker.Start();
+            var brokerUri = $"activemq:failover:({broker.Address})";
+            var received = new ConcurrentQueue<string>();
+            using var service = await StartHostAsync(serviceName, s => s.AsServer()
+                .HandleCommand<PlaceOrder>((command, context, ct) =>
+                {
+                    received.Enqueue(command.OrderId);
+                    return Task.CompletedTask;
+                })
+                .HandleRequest<GetQuote, Quote>((request, context, ct) => Task.FromResult(new Quote { Price = 9.99m })), brokerUri);
+            using var client = await StartHostAsync(serviceName, s => s.AsClient(), brokerUri);
+            var sender = client.Services.GetRequiredService<IServiceBusClient>();
+            await SendUntilReceivedAsync(sender, "o-1", received);
+
+            broker.Stop();
+            try
+            {
+                await SendUntilOneFailsAsync(sender);
+                var request = sender.RequestAsync(new GetQuote { Sku = "sku-1" }, TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+                await FinishesAsync(request, "A request while no failover: broker is up");
+                await Assert.ThrowsAnyAsync<Exception>(() => request);
+            }
+            finally
+            {
+                // So the hosts can be disposed, whatever happened
+                broker.Start();
+            }
+        }
+
+        [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldDisposeWhileNoFailoverBrokerIsUp()
+        {
+            const string serviceName = "obvs-activemq-failover-dispose";
+            using var broker = new BrokerProxy(TestBroker.Uri);
+            broker.Start();
+            var brokerUri = $"activemq:failover:({broker.Address})";
+            var received = new ConcurrentQueue<string>();
+            var service = await StartHostAsync(serviceName, s => s.AsServer()
+                .HandleCommand<PlaceOrder>((command, context, ct) =>
+                {
+                    received.Enqueue(command.OrderId);
+                    return Task.CompletedTask;
+                }), brokerUri);
+            var client = await StartHostAsync(serviceName, s => s.AsClient(), brokerUri);
+            var sender = client.Services.GetRequiredService<IServiceBusClient>();
+            await SendUntilReceivedAsync(sender, "o-1", received);
+
+            broker.Stop();
+            // Once NMS has seen the broker go, with a send waiting for it
+            await Task.Delay(1000, TestContext.Current.CancellationToken);
+            _ = sender.SendAsync(new PlaceOrder { OrderId = "o-2" }, TestContext.Current.CancellationToken);
+
+            await CompletesAsync(Task.Run(() =>
+            {
+                client.Dispose();
+                service.Dispose();
+            }, TestContext.Current.CancellationToken), "Disposing while no failover: broker is up");
+        }
+
+        [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldSendAndReceiveAgainAfterAFailoverBrokerRestarts()
+        {
+            const string serviceName = "obvs-activemq-failover-restart";
+            using var broker = new BrokerProxy(TestBroker.Uri);
+            broker.Start();
+            var brokerUri = $"activemq:failover:({broker.Address})";
+            var received = new ConcurrentQueue<string>();
+            using var service = await StartHostAsync(serviceName, s => s.AsServer()
+                .HandleCommand<PlaceOrder>((command, context, ct) =>
+                {
+                    received.Enqueue(command.OrderId);
+                    return Task.CompletedTask;
+                })
+                .HandleRequest<GetQuote, Quote>((request, context, ct) => Task.FromResult(new Quote { Price = 9.99m })), brokerUri);
+            using var client = await StartHostAsync(serviceName, s => s.AsClient(), brokerUri);
+            var sender = client.Services.GetRequiredService<IServiceBusClient>();
+            await SendUntilReceivedAsync(sender, "o-1", received);
+
+            broker.DropConnections();
+
+            await SendUntilReceivedAsync(sender, "o-2", received);
+            Assert.Equal(9.99m, (await RequestUntilAnsweredAsync(sender)).Price);
+        }
+
+        [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldMoveToTheOtherFailoverBrokerAndBack()
+        {
+            const string serviceName = "obvs-activemq-failover-two-brokers";
+            using var first = new BrokerProxy(TestBroker.Uri);
+            using var second = new BrokerProxy(TestBroker.Uri);
+            first.Start();
+            second.Start();
+            // Connects to the first broker listed first. NMS ignores failover options without the transport. prefix.
+            var brokerUri = $"activemq:failover:({first.Address},{second.Address})?transport.randomize=false";
+            var received = new ConcurrentQueue<string>();
+            using var service = await StartHostAsync(serviceName, s => s.AsServer()
+                .HandleCommand<PlaceOrder>((command, context, ct) =>
+                {
+                    received.Enqueue(command.OrderId);
+                    return Task.CompletedTask;
+                }), brokerUri);
+            using var client = await StartHostAsync(serviceName, s => s.AsClient(), brokerUri);
+            var sender = client.Services.GetRequiredService<IServiceBusClient>();
+            await SendUntilReceivedAsync(sender, "o-1", received);
+
+            first.Stop();
+            await SendUntilReceivedAsync(sender, "o-2", received);
+
+            first.Start();
+            second.Stop();
+            await SendUntilReceivedAsync(sender, "o-3", received);
+        }
+
+        // A send may go before NMS sees the broker has gone, so send until one fails. Each has to fail, not wait for ever.
+        private static async Task SendUntilOneFailsAsync(IServiceBusClient sender)
+        {
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                var send = sender.SendAsync(new PlaceOrder { OrderId = "o-down" }, TestContext.Current.CancellationToken);
+                await FinishesAsync(send, "A send while no failover: broker is up");
+                try
+                {
+                    await send;
+                }
+                catch (Exception exception) when (!(exception is OperationCanceledException))
+                {
+                    return;
+                }
+                await Task.Delay(200, TestContext.Current.CancellationToken);
+            }
+            Assert.Fail("Every send succeeded while no failover: broker was up");
+        }
+
+        // Fails, rather than waits for ever, when what it waits for blocks
+        private static async Task FinishesAsync(Task task, string what)
+        {
+            var finished = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
+            Assert.True(finished == task, $"{what} didn't finish within 20 seconds");
+        }
+
+        private static async Task CompletesAsync(Task task, string what)
+        {
+            await FinishesAsync(task, what);
+            await task;
+        }
+
+        private static async Task<T> CompletesAsync<T>(Task<T> task, string what)
+        {
+            await CompletesAsync((Task)task, what);
+            return await task;
+        }
+
         private static async Task<Quote> RequestUntilAnsweredAsync(IServiceBusClient sender)
         {
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);

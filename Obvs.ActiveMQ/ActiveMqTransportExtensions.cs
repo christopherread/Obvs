@@ -90,7 +90,8 @@ namespace Obvs.Hosting
 
         // The provider is generic in the service's message type, which the builder only knows at run time.
         // Client IDs get the bus's instance ID, as on .NET Framework they're otherwise the same for every bus
-        // in the process, and the broker refuses a second connection with the same client ID.
+        // in the process, and the broker refuses a second connection with the same client ID. A failover: URI
+        // gets a timeout, unless it sets one, so nothing waits for ever while no broker is up.
         private static IServiceEndpointProvider<IMessage, ICommand, IEvent, IRequest, IResponse> CreateProvider(ObvsTransportContext service, ActiveMqOptions options)
         {
             var providerType = typeof(ActiveMQServiceEndpointProvider<,,,,,>).MakeGenericType(
@@ -98,7 +99,7 @@ namespace Obvs.Hosting
             Action<ConnectionFactory> configureConnectionFactory = factory => factory.ClientId = $"{factory.ClientId}-{service.InstanceId}";
 
             return (IServiceEndpointProvider<IMessage, ICommand, IEvent, IRequest, IResponse>)Activator.CreateInstance(providerType,
-                service.ServiceName, options.BrokerUri, service.Serializer, service.DeserializerFactory, new List<Tuple<Type, AcknowledgementMode>>(),
+                service.ServiceName, FailoverUri.WithDefaultTimeout(options.BrokerUri), service.Serializer, service.DeserializerFactory, new List<Tuple<Type, AcknowledgementMode>>(),
                 null, null, null, null, null, null, options.UserName, options.Password, configureConnectionFactory, false);
         }
     }

@@ -8,12 +8,13 @@ using System.Threading.Tasks;
 namespace Obvs.ActiveMQ.Tests.Hosting
 {
     // Stands in for a broker that isn't up yet, or goes away: a port nothing listens on until Start, which forwards it to
-    // the test broker, and DropConnections, which closes the connections it forwarded, as a broker restarting does
+    // the test broker, DropConnections, which closes the connections it forwarded, as a broker restarting does, and Stop,
+    // which does that and stops listening too, as a broker that's down is. Two proxies stand in for two brokers.
     internal sealed class BrokerProxy : IDisposable
     {
         private readonly int _port;
         private readonly Uri _broker;
-        private readonly CancellationTokenSource _stop = new CancellationTokenSource();
+        private CancellationTokenSource _stop = new CancellationTokenSource();
         private readonly ConcurrentDictionary<TcpClient, bool> _clients = new ConcurrentDictionary<TcpClient, bool>();
         private TcpListener _listener;
 
@@ -26,42 +27,48 @@ namespace Obvs.ActiveMQ.Tests.Hosting
             free.Stop();
         }
 
-        public string Uri => $"activemq:tcp://127.0.0.1:{_port}";
+        public string Uri => $"activemq:{Address}";
+
+        // For a failover: URI
+        public string Address => $"tcp://127.0.0.1:{_port}";
 
         public void Start()
         {
+            _stop = new CancellationTokenSource();
             _listener = new TcpListener(IPAddress.Loopback, _port);
             _listener.Start();
-            _ = Task.Run(AcceptAsync);
+            var listener = _listener;
+            var stop = _stop.Token;
+            _ = Task.Run(() => AcceptAsync(listener, stop));
         }
 
-        private async Task AcceptAsync()
+        private async Task AcceptAsync(TcpListener listener, CancellationToken stop)
         {
-            while (!_stop.IsCancellationRequested)
+            while (!stop.IsCancellationRequested)
             {
                 TcpClient accepted;
                 try
                 {
-                    accepted = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    accepted = await listener.AcceptTcpClientAsync(stop);
                 }
-                catch (Exception) when (_stop.IsCancellationRequested)
+                catch (Exception) when (stop.IsCancellationRequested)
                 {
                     return;
                 }
-                _ = Task.Run(() => ForwardAsync(accepted));
+                _ = Task.Run(() => ForwardAsync(accepted, stop));
             }
         }
 
-        private async Task ForwardAsync(TcpClient accepted)
+        private async Task ForwardAsync(TcpClient accepted, CancellationToken stop)
         {
             var broker = new TcpClient();
             _clients[accepted] = true;
             _clients[broker] = true;
             try
             {
-                await broker.ConnectAsync(_broker.Host, _broker.Port, _stop.Token);
-                var fromClient = accepted.GetStream().CopyToAsync(broker.GetStream(), _stop.Token);
-                var fromBroker = broker.GetStream().CopyToAsync(accepted.GetStream(), _stop.Token);
+                await broker.ConnectAsync(_broker.Host, _broker.Port, stop);
+                var fromClient = accepted.GetStream().CopyToAsync(broker.GetStream(), stop);
+                var fromBroker = broker.GetStream().CopyToAsync(accepted.GetStream(), stop);
                 await Task.WhenAny(fromClient, fromBroker);
             }
             catch (Exception)
@@ -85,11 +92,14 @@ namespace Obvs.ActiveMQ.Tests.Hosting
             }
         }
 
-        public void Dispose()
+        public void Stop()
         {
             _stop.Cancel();
             _listener?.Stop();
+            _listener = null;
             DropConnections();
         }
+
+        public void Dispose() => Stop();
     }
 }
