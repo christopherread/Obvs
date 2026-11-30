@@ -189,6 +189,69 @@ namespace Obvs.ActiveMQ.Tests.Hosting
             Assert.Equal("o-1", (await received.Task).OrderId);
         }
 
+        [Fact, Trait("Category", "Explicit")]
+        public async Task ShouldSendAndReceiveAgainAfterTheConnectionToTheBrokerIsLost()
+        {
+            // As when the broker restarts under a running service and its client
+            const string serviceName = "obvs-activemq-connection-lost";
+            using var broker = new BrokerProxy(TestBroker.Uri);
+            broker.Start();
+            var received = new ConcurrentQueue<string>();
+            using var service = await StartHostAsync(serviceName, s => s.AsServer()
+                .HandleCommand<PlaceOrder>((command, context, ct) =>
+                {
+                    received.Enqueue(command.OrderId);
+                    return Task.CompletedTask;
+                })
+                .HandleRequest<GetQuote, Quote>((request, context, ct) => Task.FromResult(new Quote { Price = 9.99m })), broker.Uri);
+            using var client = await StartHostAsync(serviceName, s => s.AsClient(), broker.Uri);
+            var sender = client.Services.GetRequiredService<IServiceBusClient>();
+            await SendUntilReceivedAsync(sender, "o-1", received);
+
+            broker.DropConnections();
+
+            // Each of the service's sources, which share its connection, connects again
+            await SendUntilReceivedAsync(sender, "o-2", received);
+            Assert.Equal(9.99m, (await RequestUntilAnsweredAsync(sender)).Price);
+        }
+
+        private static async Task<Quote> RequestUntilAnsweredAsync(IServiceBusClient sender)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (true)
+            {
+                try
+                {
+                    return await sender.RequestAsync(new GetQuote { Sku = "sku-1" }, TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+                }
+                catch (Exception exception) when (!(exception is OperationCanceledException) && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(500, TestContext.Current.CancellationToken);
+                }
+            }
+        }
+
+        // Commands sent while the service isn't listening aren't kept, as they go to a topic, and sends fail while the
+        // client is connecting again, so send until one arrives
+        private static async Task SendUntilReceivedAsync(IServiceBusClient sender, string orderId, ConcurrentQueue<string> received)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            Exception lastFailure = null;
+            while (!received.Contains(orderId) && DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    await sender.SendAsync(new PlaceOrder { OrderId = orderId }, TestContext.Current.CancellationToken);
+                }
+                catch (Exception exception) when (!(exception is OperationCanceledException))
+                {
+                    lastFailure = exception;
+                }
+                await Task.Delay(500, TestContext.Current.CancellationToken);
+            }
+            Assert.True(received.Contains(orderId), $"The service didn't receive {orderId}. The last send that failed: {lastFailure?.Message ?? "none"}");
+        }
+
         private static async Task<IHost> StartHostAsync(string serviceName, Action<ObvsServiceBuilder> configure = null, string brokerUri = null)
         {
             var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });

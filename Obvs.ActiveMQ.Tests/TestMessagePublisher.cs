@@ -94,6 +94,27 @@ namespace Obvs.ActiveMQ.Tests
         }
 
         [Fact]
+        public async Task ShouldSendOnANewSessionOnceItsConnectionIsReplaced()
+        {
+            // A service's connection is replaced once the broker it was connected to has gone, as when it restarts
+            var connection = _connection;
+            var replacement = A.Fake<IConnection>();
+            var replacementSession = A.Fake<ISession>();
+            var replacementProducer = A.Fake<IMessageProducer>();
+            A.CallTo(() => replacement.CreateSession(A<Apache.NMS.AcknowledgementMode>.Ignored)).Returns(replacementSession);
+            A.CallTo(() => replacementSession.CreateProducer(_destination)).Returns(replacementProducer);
+            A.CallTo(() => replacementProducer.CreateBytesMessage()).Returns(_message);
+            _publisher = new MessagePublisher<IMessage>(() => connection, _destination, _serializer, _propertyProvider, _testScheduler);
+            await _publisher.PublishAsync(new TestMessage(), new Dictionary<string, string>(), TestContext.Current.CancellationToken);
+
+            connection = replacement;
+            await _publisher.PublishAsync(new TestMessage(), new Dictionary<string, string>(), TestContext.Current.CancellationToken);
+
+            A.CallTo(() => _producer.Send(A<Apache.NMS.IMessage>._, A<MsgDeliveryMode>._, A<MsgPriority>._, A<TimeSpan>._)).MustHaveHappened(1, Times.Exactly);
+            A.CallTo(() => replacementProducer.Send(A<Apache.NMS.IMessage>._, A<MsgDeliveryMode>._, A<MsgPriority>._, A<TimeSpan>._)).MustHaveHappened(1, Times.Exactly);
+        }
+
+        [Fact]
         public async Task ShouldNotPublishWhenAlreadyCancelled()
         {
             _publisher = new MessagePublisher<IMessage>(_lazyConnection, _destination, _serializer, _propertyProvider, _testScheduler);
@@ -188,7 +209,7 @@ namespace Obvs.ActiveMQ.Tests
                 lock (sent) sent.Add(((TestMessage)call.GetArgument<object>(1)).Id);
                 System.Threading.Interlocked.Decrement(ref publishing);
             });
-            var publisher = Configuration.DestinationFactory.CreatePublisher<IMessage>(_lazyConnection, "orders", DestinationType.Topic, _serializer, _propertyProvider);
+            var publisher = Configuration.DestinationFactory.CreatePublisher<IMessage>(() => _lazyConnection.Value, "orders", DestinationType.Topic, _serializer, _propertyProvider);
 
             var publishes = new List<Task>();
             for (var id = 0; id < 20; id++)

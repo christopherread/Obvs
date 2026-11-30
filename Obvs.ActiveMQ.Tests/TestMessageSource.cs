@@ -125,6 +125,48 @@ namespace Obvs.ActiveMQ.Tests
         }
 
         [Fact]
+        public void ShouldReportAnErrorWhenItsConnectionIsLost()
+        {
+            // NMS closes a connection whose broker went away, and its consumers stop without a word: the bus subscribes
+            // again when a source reports an error, and that connects again
+            var lost = new NMSConnectionException("Connection reset");
+            _source.Messages.Subscribe(_observer);
+
+            _connection.ExceptionListener += Raise.FreeForm.With(lost);
+
+            Assert.True(SpinWait.SpinUntil(() => Fake.GetCalls(_observer).Any(call => call.Method.Name == nameof(_observer.OnError)), TimeSpan.FromSeconds(5)),
+                "The source didn't report that its connection was lost");
+            A.CallTo(() => _observer.OnError(A<Exception>.That.Matches(exception => exception == lost || exception.InnerException == lost))).MustHaveHappened();
+        }
+
+        [Fact]
+        public void ShouldReportAnErrorFromEverySourceOnALostConnection()
+        {
+            // A service's sources share its connection. Closing a lost connection's consumer can fail, and NMS stops calling
+            // the connection's exception listeners at the first that throws.
+            var commandsDestination = A.Fake<IDestination>();
+            var requestsDestination = A.Fake<IDestination>();
+            var commandsConsumer = A.Fake<IMessageConsumer>();
+            var requestsConsumer = A.Fake<IMessageConsumer>();
+            A.CallTo(() => _session.CreateConsumer(commandsDestination, null, false)).Returns(commandsConsumer);
+            A.CallTo(() => _session.CreateConsumer(requestsDestination, null, false)).Returns(requestsConsumer);
+            A.CallTo(() => commandsConsumer.Close()).Throws(new NMSException("The connection is already closed!"));
+            A.CallTo(() => requestsConsumer.Close()).Throws(new NMSException("The connection is already closed!"));
+            var commands = A.Fake<IObserver<ITestMessage>>();
+            var requests = A.Fake<IObserver<ITestMessage>>();
+            new MessageSource<ITestMessage>(_lazyConnection, new[] {_deserializer}, commandsDestination, _acknowledgementMode).Messages.Subscribe(commands);
+            new MessageSource<ITestMessage>(_lazyConnection, new[] {_deserializer}, requestsDestination, _acknowledgementMode).Messages.Subscribe(requests);
+
+            _connection.ExceptionListener += Raise.FreeForm.With(new NMSConnectionException("Connection reset"));
+
+            foreach (var observer in new[] {commands, requests})
+            {
+                Assert.True(SpinWait.SpinUntil(() => Fake.GetCalls(observer).Any(call => call.Method.Name == nameof(observer.OnError)), TimeSpan.FromSeconds(5)),
+                    "A source didn't report that its connection was lost");
+            }
+        }
+
+        [Fact]
         public void ShouldConnectToBrokerWhenSubscribedTo()
         {
             _source.Messages.Subscribe(_observer);

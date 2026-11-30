@@ -7,13 +7,14 @@ using System.Threading.Tasks;
 
 namespace Obvs.ActiveMQ.Tests.Hosting
 {
-    // Stands in for a broker that isn't up yet: a port nothing listens on until Start, which forwards it to the test broker
+    // Stands in for a broker that isn't up yet, or goes away: a port nothing listens on until Start, which forwards it to
+    // the test broker, and DropConnections, which closes the connections it forwarded, as a broker restarting does
     internal sealed class BrokerProxy : IDisposable
     {
         private readonly int _port;
         private readonly Uri _broker;
         private readonly CancellationTokenSource _stop = new CancellationTokenSource();
-        private readonly ConcurrentBag<TcpClient> _clients = new ConcurrentBag<TcpClient>();
+        private readonly ConcurrentDictionary<TcpClient, bool> _clients = new ConcurrentDictionary<TcpClient, bool>();
         private TcpListener _listener;
 
         public BrokerProxy(string brokerUri)
@@ -54,8 +55,8 @@ namespace Obvs.ActiveMQ.Tests.Hosting
         private async Task ForwardAsync(TcpClient accepted)
         {
             var broker = new TcpClient();
-            _clients.Add(accepted);
-            _clients.Add(broker);
+            _clients[accepted] = true;
+            _clients[broker] = true;
             try
             {
                 await broker.ConnectAsync(_broker.Host, _broker.Port, _stop.Token);
@@ -69,8 +70,18 @@ namespace Obvs.ActiveMQ.Tests.Hosting
             }
             finally
             {
+                _clients.TryRemove(accepted, out _);
+                _clients.TryRemove(broker, out _);
                 accepted.Dispose();
                 broker.Dispose();
+            }
+        }
+
+        public void DropConnections()
+        {
+            foreach (var client in _clients.Keys)
+            {
+                client.Dispose();
             }
         }
 
@@ -78,10 +89,7 @@ namespace Obvs.ActiveMQ.Tests.Hosting
         {
             _stop.Cancel();
             _listener?.Stop();
-            foreach (var client in _clients)
-            {
-                client.Dispose();
-            }
+            DropConnections();
         }
     }
 }
