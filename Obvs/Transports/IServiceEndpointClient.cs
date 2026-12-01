@@ -105,6 +105,7 @@ namespace Obvs.Transports
             {
                 // Subscribed first, so a response can't arrive before anything is listening
                 IDisposable disposable = _responseSource.Messages.Subscribe(observer);
+                RequestSends.Sending();
 
                 Task send;
                 try

@@ -43,7 +43,7 @@ namespace Obvs
         /// within <paramref name="timeout"/>. If the request can't be sent, throws the transport's error straight away.
         /// </summary>
         /// <param name="request">The request</param>
-        /// <param name="timeout">How long to wait for the response</param>
+        /// <param name="timeout">How long to wait for the response, from when the request is sent</param>
         /// <param name="cancellationToken">Stops waiting for the response</param>
         Task<TResponse> RequestAsync<TResponse>(IRequest<TResponse> request, TimeSpan timeout, CancellationToken cancellationToken = default)
             where TResponse : class, IResponse;
@@ -64,7 +64,7 @@ namespace Obvs
         /// </summary>
         /// <param name="request">The request</param>
         /// <param name="headers">Headers to send with it, which its handler reads from <c>MessageContext.Headers</c>. Obvs sets the trace-context headers itself</param>
-        /// <param name="timeout">How long to wait for the response</param>
+        /// <param name="timeout">How long to wait for the response, from when the request is sent</param>
         /// <param name="cancellationToken">Stops waiting for the response</param>
         Task<TResponse> RequestAsync<TResponse>(IRequest<TResponse> request, IReadOnlyDictionary<string, string> headers, TimeSpan timeout, CancellationToken cancellationToken = default)
             where TResponse : class, IResponse;

@@ -25,7 +25,7 @@ namespace Obvs.ActiveMQ
     {
         private const int DrainTimeoutSecs = 2;
 
-        private readonly Lazy<IConnection> _connection;
+        private readonly Func<IConnection> _connection;
         private readonly IDestination _destination;
         private readonly IMessageSerializer _serializer;
         private readonly Func<TMessage, Dictionary<string, object>> _propertyProvider;
@@ -36,6 +36,7 @@ namespace Obvs.ActiveMQ
         private readonly Func<Task> _drainMethod;
         private readonly object _gate = new object();
 
+        private IConnection _connectedTo;
         private ISession _session;
         private IMessageProducer _producer;
         private volatile IDisposable _disposable;
@@ -57,8 +58,21 @@ namespace Obvs.ActiveMQ
             Func<TMessage, MsgDeliveryMode> deliveryMode = null,
             Func<TMessage, MsgPriority> priority = null,
             Func<TMessage, TimeSpan> timeToLive = null)
+            : this(() => lazyConnection.Value, destination, serializer, propertyProvider, deliveryMode, priority, timeToLive)
         {
-            _connection = lazyConnection;
+        }
+
+        // A connection that's replaced once it's lost, as a service's is: the publisher sends on a new session then
+        internal MessagePublisher(
+            Func<IConnection> connection,
+            IDestination destination,
+            IMessageSerializer serializer,
+            Func<TMessage, Dictionary<string, object>> propertyProvider,
+            Func<TMessage, MsgDeliveryMode> deliveryMode = null,
+            Func<TMessage, MsgPriority> priority = null,
+            Func<TMessage, TimeSpan> timeToLive = null)
+        {
+            _connection = connection;
             _destination = destination;
             _serializer = serializer;
             _propertyProvider = propertyProvider ?? (message => new Dictionary<string, object>()) ;
@@ -88,7 +102,19 @@ namespace Obvs.ActiveMQ
             Func<TMessage, MsgDeliveryMode> deliveryMode = null,
             Func<TMessage, MsgPriority> priority = null,
             Func<TMessage, TimeSpan> timeToLive = null)
-            : this(lazyConnection, destination, serializer, propertyProvider, deliveryMode, priority, timeToLive)
+            : this(() => lazyConnection.Value, destination, serializer, propertyProvider, scheduler, deliveryMode, priority, timeToLive)
+        {
+        }
+
+        internal MessagePublisher(Func<IConnection> connection,
+            IDestination destination,
+            IMessageSerializer serializer,
+            Func<TMessage, Dictionary<string, object>> propertyProvider,
+            IScheduler scheduler,
+            Func<TMessage, MsgDeliveryMode> deliveryMode = null,
+            Func<TMessage, MsgPriority> priority = null,
+            Func<TMessage, TimeSpan> timeToLive = null)
+            : this(connection, destination, serializer, propertyProvider, deliveryMode, priority, timeToLive)
         {
             _publishMethod = (message, headers, cancellationToken) => scheduler.ScheduleAsync(() => Publish(message, headers, cancellationToken));
             _drainMethod = () => scheduler.ScheduleAsync(() => { });
@@ -112,7 +138,20 @@ namespace Obvs.ActiveMQ
             Func<TMessage, MsgDeliveryMode> deliveryMode = null,
             Func<TMessage, MsgPriority> priority = null,
             Func<TMessage, TimeSpan> timeToLive = null)
-            : this(lazyConnection, destination, serializer, propertyProvider, deliveryMode, priority, timeToLive)
+            : this(() => lazyConnection.Value, destination, serializer, propertyProvider, taskScheduler, deliveryMode, priority, timeToLive)
+        {
+        }
+
+        internal MessagePublisher(
+            Func<IConnection> connection,
+            IDestination destination,
+            IMessageSerializer serializer,
+            Func<TMessage, Dictionary<string, object>> propertyProvider,
+            TaskScheduler taskScheduler,
+            Func<TMessage, MsgDeliveryMode> deliveryMode = null,
+            Func<TMessage, MsgPriority> priority = null,
+            Func<TMessage, TimeSpan> timeToLive = null)
+            : this(connection, destination, serializer, propertyProvider, deliveryMode, priority, timeToLive)
         {
             var taskFactory = new TaskFactory(taskScheduler);
             _publishMethod = (message, headers, cancellationToken) => taskFactory.StartNew(() => Publish(message, headers, cancellationToken), cancellationToken);
@@ -127,7 +166,25 @@ namespace Obvs.ActiveMQ
                 throw new InvalidOperationException("MessagePublisher has been disposed already.");
             }
 
-            return _publishMethod(message, headers, cancellationToken);
+            var publish = _publishMethod(message, headers, cancellationToken);
+            return cancellationToken.CanBeCanceled ? FinishedOrCancelledAsync(publish, cancellationToken) : publish;
+        }
+
+        // NMS takes no token once it's sending, and NMS's failover: transport waits for a broker until its timeout.
+        // So the caller stops waiting once cancelled, and the send carries on until it's sent or fails: a cancelled send
+        // may still reach the broker. Its failure then goes nowhere, as the caller has gone.
+        private static async Task FinishedOrCancelledAsync(Task publish, CancellationToken cancellationToken)
+        {
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelled.TrySetResult(true)))
+            {
+                if (await Task.WhenAny(publish, cancelled.Task).ConfigureAwait(false) != publish)
+                {
+                    _ = publish.ContinueWith(sent => sent.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+            }
+            await publish.ConfigureAwait(false);
         }
 
         // A publish still waiting its turn is dropped if it's cancelled by then
@@ -144,16 +201,16 @@ namespace Obvs.ActiveMQ
                 return;
             }
 
-            Connect();
+            var producer = Connect();
 
             AppendTypeNameProperty(message, properties);
 
-            var msg = GenerateMessage(message, _producer, _serializer);
+            var msg = GenerateMessage(message, producer, _serializer);
 
             msg.Properties.AddProperties(properties);
             SetHeaders(msg, headers);
 
-            _producer.Send(msg, _deliveryMode(message), _priority(message), _timeToLive(message));
+            producer.Send(msg, _deliveryMode(message), _priority(message), _timeToLive(message));
         }
         
         /// <summary>Creates the ActiveMQ message for <paramref name="message"/>, a bytes message unless overridden.</summary>
@@ -202,34 +259,63 @@ namespace Obvs.ActiveMQ
             }
         }
 
-        private void Connect()
+        // A new connection, once the last was lost, gets a new session
+        private IMessageProducer Connect()
         {
-            if (_disposable == null)
+            var connection = _connection();
+            lock (_gate)
             {
-                lock (_gate)
+                if (connection == _connectedTo)
                 {
-                    if (_disposable == null)
-                    {
-                        _session = _connection.Value.CreateSession(Apache.NMS.AcknowledgementMode.AutoAcknowledge);
-                        _producer = _session.CreateProducer(_destination);
-
-                        _disposable = Disposable.Create(() =>
-                        {
-                            _disposed = true;
-
-                            DrainScheduler();
-
-                            ConnectionClosing.Close(_connection.Value, () =>
-                            {
-                                _producer.Close();
-                                _producer.Dispose();
-                                _session.Close();
-                                _session.Dispose();
-                            });
-                        });
-                    }
+                    return _producer;
                 }
+
+                CloseSession();
+                _session = connection.CreateSession(Apache.NMS.AcknowledgementMode.AutoAcknowledge);
+                _producer = _session.CreateProducer(_destination);
+                _connectedTo = connection;
+
+                if (_disposable == null)
+                {
+                    _disposable = Disposable.Create(() =>
+                    {
+                        _disposed = true;
+
+                        DrainScheduler();
+
+                        lock (_gate)
+                        {
+                            CloseSession();
+                        }
+                    });
+                }
+                return _producer;
             }
+        }
+
+        private void CloseSession()
+        {
+            var connection = _connectedTo;
+            if (connection == null)
+            {
+                return;
+            }
+
+            try
+            {
+                ConnectionClosing.Close(connection, () =>
+                {
+                    _producer.Close();
+                    _producer.Dispose();
+                    _session.Close();
+                    _session.Dispose();
+                });
+            }
+            catch (NMSException)
+            {
+                // The connection was lost, and its session with it
+            }
+            _connectedTo = null;
         }
 
         private void DrainScheduler()

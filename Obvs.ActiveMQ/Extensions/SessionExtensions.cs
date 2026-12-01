@@ -20,8 +20,15 @@ namespace Obvs.ActiveMQ.Extensions
                         () =>
                         {
                             consumer.Listener -= observer.OnNext;
-                            consumer.Close();
-                            consumer.Dispose();
+                            try
+                            {
+                                consumer.Close();
+                                consumer.Dispose();
+                            }
+                            catch (NMSException)
+                            {
+                                // The connection was lost, and the consumer with it
+                            }
                             consumer = null;
                         });
                 });
