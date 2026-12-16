@@ -5,7 +5,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Obvs" Version="7.0.2" />
+    <PackageReference Include="Obvs" Version="7.0.12" />
   </ItemGroup>
 
 </Project>
